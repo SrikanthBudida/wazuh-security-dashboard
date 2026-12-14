@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Wazuh Security Operations Dashboard</title>
+  <link rel="stylesheet" href="/static/ops-ui.css" />
+  <script src="/static/ops-ui.js"></script>
+  <script src="/static/chart.umd.js"></script>
+</head>
+<body>
+<header class="top">
+  <h1>🛡️ Wazuh Security Operations <span class="tag">SOC DASHBOARD</span></h1>
+  <nav>
+    <label class="btn" title="Upload Wazuh alerts.json">⬆ Ingest alerts<input id="upload" type="file" accept=".json,.jsonl" hidden /></label>
+    <a class="btn" href="/api/report" target="_blank">📄 Incident report</a>
+    <a class="btn" href="/docs" target="_blank">API</a>
+    <button class="btn" onclick="ops.toggleTheme()" aria-label="Toggle theme">☀︎/☾ Theme</button>
+  </nav>
+</header>
+<main>
+  <section class="kpis" id="kpis"></section>
+
+  <div class="grid two">
+    <div class="card"><h2>Alert volume by hour</h2><div class="chart"><canvas id="timeline"></canvas></div></div>
+    <div class="card"><h2>Top rules</h2><div class="chart"><canvas id="rules"></canvas></div></div>
+  </div>
+
+  <div class="grid half" style="margin-top:14px">
+    <div class="card"><h2>Incidents</h2><div class="scroll" id="incidents"></div></div>
+    <div class="card"><h2>Alerts by device</h2><div class="scroll" id="devices"></div></div>
+  </div>
+
+  <div class="grid half" style="margin-top:14px">
+    <div class="card">
+      <h2>CVE tracking
+        <select id="cveFilter"><option value="">All</option><option value="open" selected>Open</option><option value="mitigated">Mitigated</option><option value="accepted">Accepted</option></select>
+      </h2>
+      <div class="scroll" id="cves"></div>
+    </div>
+    <div class="card"><h2>Duplicate alert groups <span class="muted" style="text-transform:none;letter-spacing:0">same rule · same device · same subject</span></h2><div class="scroll" id="groups"></div></div>
+  </div>
+</main>
+<footer>Demo data only · Self-hosted · FastAPI + SQLite</footer>
+
+<script>
+const charts = {};
+const sevOf = (lvl) => (lvl >= 15 ? "critical" : lvl >= 12 ? "high" : lvl >= 7 ? "medium" : "low");
+
+async function load() {
+  const [s, tl, rules, devices, incidents, groups] = await Promise.all([
+    ops.api("/api/summary"), ops.api("/api/timeline"), ops.api("/api/rules?limit=8"),
+    ops.api("/api/devices"), ops.api("/api/incidents"), ops.api("/api/groups?min_occurrences=2"),
+  ]);
+
+  document.getElementById("kpis").innerHTML = [
+    ["Alerts ingested", s.total_alerts.toLocaleString(), `${s.devices} devices reporting`, ""],
+    ["Unique alerts", s.unique_alerts.toLocaleString(), "after de-duplication", ""],
+    ["Duplicates suppressed", s.duplicates_suppressed.toLocaleString(), `${Math.round(s.dedup_ratio * 100)}% noise removed`, "good"],
+    ["High / critical", s.high_or_critical.toLocaleString(), "rule level ≥ 12", "warn"],
+    ["Open CVEs", s.open_cves, "distinct vulnerabilities", "warn"],
+    ["Open incidents", s.open_incidents, "need triage", s.open_incidents ? "alert" : "good"],
+  ].map(([l, v, sub, cls]) => `<div class="kpi ${cls}"><div class="label">${l}</div><div class="value">${v}</div><div class="sub">${sub}</div></div>`).join("");
+
+  drawCharts(tl, rules);
+
+  ops.table(document.getElementById("incidents"), [
+    { label: "#", key: "id" },
+    { label: "Severity", render: (r) => ops.pill(r.severity) },
+    { label: "Title", render: (r) => `${ops.esc(r.title)}<div class="muted mono">${ops.esc(r.cve || "rule " + r.rule_id)} · ×${r.occurrences}</div>` },
+    { label: "Status", render: (r) => `<select onchange="setIncident(${r.id}, this.value)">${["open", "investigating", "resolved"].map((o) => `<option ${o === r.status ? "selected" : ""}>${o}</option>`).join("")}</select>` },
+  ], incidents, "No incidents 🎉");
+
+  ops.table(document.getElementById("devices"), [
+    { label: "Device", render: (r) => `<span class="mono">${ops.esc(r.device)}</span>` },
+    { label: "Alerts", key: "alerts" },
+    { label: "Unique", key: "unique_alerts" },
+    { label: "High", render: (r) => (r.high_alerts ? `<b style="color:var(--high)">${r.high_alerts}</b>` : 0) },
+    { label: "CVEs", key: "cves" },
+    { label: "Max", render: (r) => ops.pill(sevOf(r.max_level)) },
+  ], devices);
+
+  ops.table(document.getElementById("groups"), [
+    { label: "×", render: (r) => `<b>${r.occurrences}</b>` },
+    { label: "Rule", render: (r) => `${ops.esc(r.rule_desc)}<div class="muted mono">${ops.esc(r.rule_id)} · ${ops.esc(r.agent_name)}</div>` },
+    { label: "Window", render: (r) => `<span class="mono">${r.first_seen.slice(11, 16)}–${r.last_seen.slice(11, 16)}</span>` },
+  ], groups, "No duplicates");
+
+  await loadCves();
+}
+
+async function loadCves() {
+  const f = document.getElementById("cveFilter").value;
+  const rows = await ops.api("/api/cves" + (f ? `?status=${f}` : ""));
+  ops.table(document.getElementById("cves"), [
+    { label: "CVE", render: (r) => `<a class="mono" href="https://nvd.nist.gov/vuln/detail/${ops.esc(r.cve)}" target="_blank" rel="noopener">${ops.esc(r.cve)}</a>` },
+    { label: "Severity", render: (r) => ops.pill(r.severity) },
+    { label: "Package", render: (r) => `<span class="mono">${ops.esc(r.package)}</span>` },
+    { label: "Devices", render: (r) => `<span title="${ops.esc(r.devices)}">${r.affected_devices}</span>` },
+    { label: "Status", render: (r) => `<select onchange="setCve('${ops.esc(r.cve)}', this.value)">${["open", "mitigated", "accepted"].map((o) => `<option ${o === r.status ? "selected" : ""}>${o}</option>`).join("")}</select>` },
+  ], rows, "No CVEs");
+}
+
+function drawCharts(tl, rules) {
+  const c = ops.chartColors();
+  Chart.defaults.color = c.fg; Chart.defaults.borderColor = c.grid; Chart.defaults.font.family = "Inter, system-ui, sans-serif";
+  Object.values(charts).forEach((ch) => ch.destroy());
+  charts.tl = new Chart(document.getElementById("timeline"), {
+    type: "bar",
+    data: { labels: tl.map((r) => r.hour.slice(5, 13).replace("T", " ") + "h"),
+      datasets: [
+        { label: "All alerts", data: tl.map((r) => r.alerts - r.high), backgroundColor: c.accent, stack: "a", borderRadius: 2 },
+        { label: "High / critical", data: tl.map((r) => r.high), backgroundColor: "#ea580c", stack: "a", borderRadius: 2 },
+      ] },
+    options: { maintainAspectRatio: false, plugins: { legend: { position: "bottom", labels: { boxWidth: 10 } } }, scales: { x: { stacked: true, ticks: { maxTicksLimit: 12 } }, y: { stacked: true } } },
+  });
+  charts.rules = new Chart(document.getElementById("rules"), {
+    type: "bar",
+    data: { labels: rules.map((r) => r.rule_desc.length > 34 ? r.rule_desc.slice(0, 32) + "…" : r.rule_desc),
+      datasets: [{ data: rules.map((r) => r.alerts), backgroundColor: rules.map((r) => (r.level >= 12 ? "#ea580c" : c.accent)), borderRadius: 3 }] },
+    options: { indexAxis: "y", maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { ticks: { font: { size: 11 } } } } },
+  });
+}
+
+async function setIncident(id, status) {
+  try { await ops.api(`/api/incidents/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status }) }); ops.toast(`Incident #${id} → ${status}`); load(); }
+  catch (e) { ops.toast("Error: " + e.message); }
+}
+async function setCve(cve, status) {
+  try { await ops.api(`/api/cves/${encodeURIComponent(cve)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status }) }); ops.toast(`${cve} → ${status}`); load(); }
+  catch (e) { ops.toast("Error: " + e.message); }
+}
+document.getElementById("cveFilter").addEventListener("change", loadCves);
+document.getElementById("upload").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const fd = new FormData(); fd.append("file", f);
+  try { const r = await ops.api("/api/ingest", { method: "POST", body: fd }); ops.toast(`Ingested ${r.inserted} alerts (${r.duplicates_folded} duplicates folded)`); load(); }
+  catch (err) { ops.toast("Upload failed: " + err.message); }
+  e.target.value = "";
+});
+window.onThemeChange = load;
+load().catch((e) => ops.toast("Failed to load: " + e.message));
+</script>
+</body>
+</html>
